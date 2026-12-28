@@ -3,10 +3,12 @@
 #include <Core/Types.h>
 #include <Storages/MergeTree/MergeTreePartInfo.h>
 #include <Disks/IDisk.h>
+#include <functional>
 #include <limits>
 #include <map>
 #include <list>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 
@@ -133,8 +135,8 @@ public:
 ///  1           77_20_20_0      77_15147918179036854170_6725063583757244937
 /// Also stores them in memory in hash table with limited size.
 ///
-/// On a disk that supports appending, records are appended to the current log file. Other disks (`s3_plain_rewritable`)
-/// can only replace a file as a whole, so there the contents of the current log are also kept in memory, and every operation
+/// On a disk that supports appending, records are appended to the current log file. On disks that can only replace
+/// a file atomically (`s3_plain_rewritable`), the contents of the current log are also kept in memory, and every operation
 /// overwrites the file with all of them. The size of a log file is limited there, so an operation costs one small upload.
 /// Creating a file per operation instead would also cost a removal of an outdated file per operation, which takes several
 /// requests to the object storage, and would keep a file for every record of the window.
@@ -169,7 +171,9 @@ public:
     void dropPart(const MergeTreePartInfo & drop_part_info, bool sync_to_disk = false, bool include_covered_parts = true);
 
     /// Load history from disk. Ignores broken logs.
-    void load();
+    /// When recovering an overwritten file, check that the last logged insert reached the table before replaying it.
+    using PartExists = std::function<bool(const MergeTreePartInfo &)>;
+    void load(const PartExists & part_exists = {});
 
     void setDeduplicationWindowSize(size_t deduplication_window_);
 
@@ -211,6 +215,7 @@ private:
     /// Disk where log is stored
     DiskPtr disk;
     const bool disk_supports_writing_with_append;
+    const bool can_overwrite_atomically;
 
     bool stopped{false};
 
@@ -258,7 +263,7 @@ private:
     void dropPartAndPublish(const MergeTreePartInfo & drop_part_info, bool sync_to_disk, bool include_covered_parts);
 
     /// Load single log from disk. In case of corruption throws exceptions
-    size_t loadSingleLog(const std::string & path);
+    size_t loadSingleLog(const std::string & path, const PartExists & part_exists, std::optional<size_t> & truncate_to);
 };
 
 }

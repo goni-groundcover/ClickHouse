@@ -11,6 +11,7 @@
 #include <IO/WriteHelpers.h>
 #include <IO/WriteSettings.h>
 #include <Storages/MergeTree/MergeTreeDeduplicationLog.h>
+#include <Storages/MergeTree/checkDataPart.h>
 #include <algorithm>
 #include <boost/algorithm/string/join.hpp>
 #include <boost/algorithm/string/split.hpp>
@@ -21,6 +22,8 @@
 #include <Common/ServerOwnedMemory.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/StringWithMemoryTracking.h>
+#include <Common/VectorWithMemoryTracking.h>
 #include <Common/logger_useful.h>
 
 namespace DB
@@ -88,6 +91,26 @@ void readRecord(MergeTreeDeduplicationLogRecord & record, ReadBuffer & in)
     assertChar('\n', in);
 }
 
+void overwriteLog(const DiskPtr & disk, const std::string & path, std::string_view content)
+{
+    /// The previous contents of the file must not be lost if the server is killed in the middle of the write.
+    WriteSettings write_settings;
+    write_settings.object_storage_write_atomically = true;
+
+    const size_t buf_size = std::clamp<size_t>(content.size(), 1, DBMS_DEFAULT_BUFFER_SIZE);
+    auto writer = disk->writeFile(path, buf_size, WriteMode::Rewrite, write_settings);
+    try
+    {
+        writer->write(content.data(), content.size());
+        writer->finalize();
+        writer->sync();
+    }
+    catch (...)
+    {
+        writer->cancel();
+        throw;
+    }
+}
 
 std::string getLogPath(const std::string & prefix, size_t number)
 {
@@ -117,12 +140,13 @@ MergeTreeDeduplicationLog::MergeTreeDeduplicationLog(
     , deduplication_map(deduplication_window)
     , disk(disk_)
     , disk_supports_writing_with_append(supportWritingWithAppend(disk))
+    , can_overwrite_atomically(!disk_supports_writing_with_append && disk->getObjectStorage()->supportsAtomicWrite())
 {
     if (deduplication_window != 0 && !disk->existsDirectory(logs_dir))
         disk->createDirectories(logs_dir);
 }
 
-void MergeTreeDeduplicationLog::load()
+void MergeTreeDeduplicationLog::load(const PartExists & part_exists)
 {
     /// Table state: not charged to the query that happens to touch it, and kept in the arena for state
     /// that outlives queries rather than fragmenting the ones serving them.
@@ -155,19 +179,40 @@ void MergeTreeDeduplicationLog::load()
         /// Order important, we load history from the begging to the end
         for (auto & [log_number, desc] : existing_logs)
         {
+            std::optional<size_t> truncate_to;
+            const bool check_tail = can_overwrite_atomically && log_number == current_log_number;
             try
             {
-                desc.entries_count = loadSingleLog(desc.path);
+                desc.entries_count = loadSingleLog(desc.path, check_tail ? part_exists : PartExists{}, truncate_to);
             }
             catch (...)
             {
+                /// A transient failure must not make us skip recovery and start a newer log.
+                if (check_tail && (isRetryableException(std::current_exception()) || isIOErrorException(std::current_exception())))
+                    throw;
                 tryLogCurrentException(__PRETTY_FUNCTION__, "Error while loading MergeTree deduplication log on path " + desc.path);
+            }
+
+            if (truncate_to)
+            {
+                /// A later insert can reuse the missing part's block number. Repair the log before accepting
+                /// inserts and fail the attach if the repair fails, so the next attach checks the same tail.
+                LOG_WARNING(getLogger("MergeTreeDeduplicationLog"),
+                    "Removing records for a missing final part from deduplication log {} at offset {}", desc.path, *truncate_to);
+                if (*truncate_to == 0)
+                    disk->removeFileIfExists(desc.path);
+                else
+                {
+                    StringWithMemoryTracking prefix(*truncate_to, '\0');
+                    disk->readFile(desc.path, getReadSettings())->readStrict(prefix.data(), prefix.size());
+                    overwriteLog(disk, desc.path, prefix);
+                }
             }
         }
 
         if (!disk_supports_writing_with_append)
         {
-            /// Nothing is written or removed until the first operation.
+            /// Leave the recovered log closed. The next operation creates a new file.
             startNewLog();
             return;
         }
@@ -183,20 +228,58 @@ void MergeTreeDeduplicationLog::load()
     }
 }
 
-size_t MergeTreeDeduplicationLog::loadSingleLog(const std::string & path)
+size_t MergeTreeDeduplicationLog::loadSingleLog(
+    const std::string & path, const PartExists & part_exists, std::optional<size_t> & truncate_to)
 {
     auto read_buf = disk->readFile(path, getReadSettings());
+
+    /// `MergeTreeSink` publishes the log before renaming the part under the parts lock. A crash or
+    /// failed metadata commit can leave the final part's records on disk without the part. Defer
+    /// the whole group until we know it is committed, so it cannot evict valid ids from a full window.
+    VectorWithMemoryTracking<std::string> pending_ids;
+    std::string pending_part;
+    size_t pending_offset = 0;
+    auto apply_pending = [&]
+    {
+        auto info = MergeTreePartInfo::fromPartName(pending_part, format_version);
+        for (const auto & id : pending_ids)
+            deduplication_map.insert(id, info);
+        pending_ids.clear();
+    };
 
     size_t total_entries = 0;
     while (!read_buf->eof())
     {
+        const size_t offset = read_buf->count();
         MergeTreeDeduplicationLogRecord record;
         readRecord(record, *read_buf);
+        if (!pending_ids.empty() && (record.operation != MergeTreeDeduplicationOp::ADD || pending_part != record.part_name))
+            apply_pending();
+
         if (record.operation == MergeTreeDeduplicationOp::DROP)
             deduplication_map.erase(record.block_id);
+        else if (part_exists)
+        {
+            if (pending_ids.empty())
+            {
+                pending_part = std::move(record.part_name);
+                pending_offset = offset;
+            }
+            pending_ids.push_back(std::move(record.block_id));
+        }
         else
             deduplication_map.insert(record.block_id, MergeTreePartInfo::fromPartName(record.part_name, format_version));
         total_entries++;
+    }
+
+    if (!pending_ids.empty())
+    {
+        if (!part_exists(MergeTreePartInfo::fromPartName(pending_part, format_version)))
+        {
+            truncate_to = pending_offset;
+            return total_entries - pending_ids.size();
+        }
+        apply_pending();
     }
     return total_entries;
 }
@@ -353,24 +436,7 @@ void MergeTreeDeduplicationLog::publishCurrentLog(size_t num_new_records)
     /// Reset only when everything is written, so it remains set if anything below throws.
     current_log_is_unpublished = true;
 
-    /// The previous contents of the file must not be lost if the server is killed in the middle of the write.
-    WriteSettings write_settings;
-    write_settings.object_storage_write_atomically = true;
-
-    const size_t buf_size = std::clamp<size_t>(current_log_content.size(), 1, DBMS_DEFAULT_BUFFER_SIZE);
-    auto writer = disk->writeFile(description.path, buf_size, WriteMode::Rewrite, write_settings);
-    try
-    {
-        writer->write(current_log_content.data(), current_log_content.size());
-        writer->finalize();
-        writer->sync();
-    }
-    catch (...)
-    {
-        writer->cancel();
-        throw;
-    }
-
+    overwriteLog(disk, description.path, current_log_content);
     current_log_is_unpublished = false;
 }
 
@@ -382,7 +448,8 @@ void MergeTreeDeduplicationLog::rotateAndDropAfterPublish() noexcept
     /// (see also `rotateAndDropIfNeededAfterWrite`).
     try
     {
-        if (current_log_content.size() >= MAX_OVERWRITTEN_LOG_SIZE)
+        /// A backend that truncates its target before writing must never reuse a published log.
+        if (!can_overwrite_atomically || current_log_content.size() >= MAX_OVERWRITTEN_LOG_SIZE)
             startNewLog();
 
         dropOutdatedLogs(MAX_LOGS_TO_DROP_PER_OPERATION);
@@ -416,8 +483,8 @@ void MergeTreeDeduplicationLog::addPartAndPublish(const std::vector<std::string>
     catch (...)
     {
         /// The insert fails, so its records must not be published by the next operation. The state of the file is unknown now:
-        /// it may have the new records if only the response of the object storage was lost, or it may be removed by the rollback
-        /// of the disk transaction. The next operation or `shutdown` overwrites it with the correct contents.
+        /// it may have the new records if the upload succeeded but the metadata commit failed. The next write or
+        /// `shutdown` replaces them. After a crash, `load` checks the final part before replaying its records.
         current_log_content.resize(previous_size);
         existing_logs[current_log_number].entries_count -= block_ids.size();
         throw;

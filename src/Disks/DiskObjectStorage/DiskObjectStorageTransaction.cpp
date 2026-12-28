@@ -27,6 +27,7 @@
 #include <Common/threadPoolCallbackRunner.h>
 #include <base/defines.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <memory>
 #include <ranges>
@@ -273,8 +274,19 @@ std::unique_ptr<WriteBufferFromFileBase> DiskObjectStorageTransaction::writeFile
     /// Does metadata_storage support empty files without actual blobs in the object_storage?
     const bool create_blob_if_empty = !metadata_storage->supportsEmptyFilesWithoutBlobs();
 
+    /// An atomic replacement can reuse the key of a committed file. If the metadata commit fails after
+    /// the upload, deleting that key in `undo` would lose both versions. Only newly allocated keys belong
+    /// to the transaction, including a new key allocated when breaking a hard link.
+    bool remove_on_rollback = true;
+    if (autocommit && settings.object_storage_write_atomically && metadata_storage->getType() == MetadataStorageType::PlainRewritable)
+    {
+        if (auto existing = metadata_storage->getStorageObjectsIfExist(path))
+            remove_on_rollback = !std::ranges::contains(*existing, object.remote_path, &StoredObject::remote_path);
+    }
+
     /// Builds the blob write stack; deferred so a fully inline write never touches the object storage.
-    auto create_blob_buffer = [disk_tx = shared_from_this(), path, object, buf_size, write_settings = settings, enabled_locations]() mutable -> std::unique_ptr<WriteBuffer>
+    auto create_blob_buffer = [disk_tx = shared_from_this(), path, object, buf_size, write_settings = settings, enabled_locations, remove_on_rollback]()
+        mutable -> std::unique_ptr<WriteBuffer>
     {
         ForkWriteBuffer::WriteBufferPtrs writers;
         for (const auto & location : enabled_locations)
@@ -315,7 +327,8 @@ std::unique_ptr<WriteBufferFromFileBase> DiskObjectStorageTransaction::writeFile
             }
 
             writers.push_back(std::move(writer));
-            disk_tx->written_blobs[location].push_back(object);
+            if (remove_on_rollback)
+                disk_tx->written_blobs[location].push_back(object);
         }
 
         return std::make_unique<ForkWriteBuffer>(std::move(writers));

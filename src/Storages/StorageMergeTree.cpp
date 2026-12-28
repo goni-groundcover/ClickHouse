@@ -2654,7 +2654,7 @@ void StorageMergeTree::loadDeduplicationLog()
     if (!disk->isReadOnly())
     {
         deduplication_log = std::make_unique<MergeTreeDeduplicationLog>(path, (*settings)[MergeTreeSetting::non_replicated_deduplication_window], format_version, disk);
-        deduplication_log->load();
+        deduplication_log->load([this](const MergeTreePartInfo & info) { return getActiveContainingPart(info) != nullptr; });
 
         /// An INSERT whose transaction was unresolved at shutdown keeps its entries, and the part loads rolled back
         /// if the transaction never committed.
