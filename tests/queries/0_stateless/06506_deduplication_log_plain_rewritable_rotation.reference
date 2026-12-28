@@ -1,0 +1,8 @@
+-- the window needs both files, and both retries are duplicates after a restart
+deduplication_log_1.txt
+deduplication_log_2.txt
+1202
+-- the newer files cover the window, the oldest one is removed, and only the second insert is still in the window
+deduplication_log_2.txt
+deduplication_log_3.txt
+1453

@@ -7,8 +7,11 @@
 #include <IO/ReadBufferFromFileBase.h>
 #include <IO/ReadHelpers.h>
 #include <IO/WriteBufferFromFileBase.h>
+#include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
+#include <IO/WriteSettings.h>
 #include <Storages/MergeTree/MergeTreeDeduplicationLog.h>
+#include <algorithm>
 #include <boost/algorithm/string/join.hpp>
 #include <boost/algorithm/string/split.hpp>
 #include <boost/algorithm/string/trim.hpp>
@@ -36,6 +39,16 @@ namespace FailPoints
 
 namespace
 {
+
+/// On a disk that cannot append, a log is overwritten as a whole by every operation until it reaches this size.
+/// The time and the price of a small upload almost do not depend on its size, so a log should be large enough to make
+/// the creation and the removal of log files rare, and small enough to keep the uploads small.
+constexpr size_t MAX_OVERWRITTEN_LOG_SIZE = 64 * 1024;
+
+/// On a disk that cannot append, how many outdated logs an operation can remove. An operation creates at most one log, so any
+/// limit greater than one gets rid of all outdated logs eventually. There can be as many of them as records in the window
+/// after an upgrade from a version that created a log per operation, and it would take too long to remove them all at once.
+constexpr size_t MAX_LOGS_TO_DROP_PER_OPERATION = 2;
 
 /// Deduplication operation part was dropped or added
 enum class MergeTreeDeduplicationOp : uint8_t
@@ -152,6 +165,13 @@ void MergeTreeDeduplicationLog::load()
             }
         }
 
+        if (!disk_supports_writing_with_append)
+        {
+            /// Nothing is written or removed until the first operation.
+            startNewLog();
+            return;
+        }
+
         /// Start new log, drop previous
         rotateAndDropIfNeeded();
 
@@ -217,7 +237,7 @@ void MergeTreeDeduplicationLog::rotate()
     current_writer = std::move(new_writer);
 }
 
-void MergeTreeDeduplicationLog::dropOutdatedLogs()
+void MergeTreeDeduplicationLog::dropOutdatedLogs(size_t max_logs_to_drop)
 {
     size_t current_sum = 0;
     size_t remove_from_value = 0;
@@ -246,7 +266,7 @@ void MergeTreeDeduplicationLog::dropOutdatedLogs()
     if (remove_from_value != 0)
     {
         /// Go from the beginning to the end and drop all outdated logs
-        for (auto itr = existing_logs.begin(); itr != existing_logs.end();)
+        for (auto itr = existing_logs.begin(); itr != existing_logs.end() && max_logs_to_drop > 0; --max_logs_to_drop)
         {
             size_t number = itr->first;
             LOG_DEBUG(getLogger("MergeTreeDeduplicationLog"), "Dropping outdated deduplication log {}", itr->second.path);
@@ -263,9 +283,10 @@ void MergeTreeDeduplicationLog::dropOutdatedLogs()
 
 void MergeTreeDeduplicationLog::rotateAndDropIfNeeded()
 {
+    chassert(disk_supports_writing_with_append);
+
     /// If we don't have logs at all or already have enough records in current
-    /// For the disk that doesn't support writing with append, we can't append logs to the last file.
-    if (existing_logs.empty() || existing_logs[current_log_number].entries_count >= rotate_interval || !disk_supports_writing_with_append)
+    if (existing_logs.empty() || existing_logs[current_log_number].entries_count >= rotate_interval)
     {
         rotate();
         dropOutdatedLogs();
@@ -291,8 +312,10 @@ void MergeTreeDeduplicationLog::rotateAndDropIfNeededAfterWrite()
 
 void MergeTreeDeduplicationLog::prepareToWrite()
 {
+    chassert(disk_supports_writing_with_append);
+
     /// A failed flush cancels the writer, and a canceled buffer rejects every later write, so a dead
-    /// writer must be replaced. `rotate` also works on a disk that cannot append.
+    /// writer must be replaced.
     if (current_writer && (current_writer->isCanceled() || current_writer->isFinalized()))
     {
         /// A canceled writer has failed to flush, so the records written to it may be lost.
@@ -303,14 +326,153 @@ void MergeTreeDeduplicationLog::prepareToWrite()
     else if (!current_writer)
     {
         /// There is no writer for an unfinished log until the first record is written to it, so open
-        /// it here (see the comment in `load`). A disk that cannot append gets a new log instead.
-        if (disk_supports_writing_with_append && !existing_logs.empty())
+        /// it here (see the comment in `load`).
+        if (!existing_logs.empty())
             current_writer = disk->writeFile(existing_logs.rbegin()->second.path, DBMS_DEFAULT_BUFFER_SIZE, WriteMode::Append);
         else
             rotate();
     }
 
     chassert(current_writer != nullptr);
+}
+
+void MergeTreeDeduplicationLog::startNewLog()
+{
+    ++current_log_number;
+    current_log_content.clear();
+    current_log_is_unpublished = false;
+}
+
+void MergeTreeDeduplicationLog::publishCurrentLog(size_t num_new_records)
+{
+    /// Remember the log before writing it: a failed write may leave the file, and it has to be removed with the other old logs.
+    auto & description = existing_logs.try_emplace(
+        current_log_number, MergeTreeDeduplicationLogNameDescription{getLogPath(logs_dir, current_log_number), 0}).first->second;
+    description.entries_count += num_new_records;
+
+    /// Reset only when everything is written, so it remains set if anything below throws.
+    current_log_is_unpublished = true;
+
+    /// The previous contents of the file must not be lost if the server is killed in the middle of the write.
+    WriteSettings write_settings;
+    write_settings.object_storage_write_atomically = true;
+
+    const size_t buf_size = std::clamp<size_t>(current_log_content.size(), 1, DBMS_DEFAULT_BUFFER_SIZE);
+    auto writer = disk->writeFile(description.path, buf_size, WriteMode::Rewrite, write_settings);
+    try
+    {
+        writer->write(current_log_content.data(), current_log_content.size());
+        writer->finalize();
+        writer->sync();
+    }
+    catch (...)
+    {
+        writer->cancel();
+        throw;
+    }
+
+    current_log_is_unpublished = false;
+}
+
+void MergeTreeDeduplicationLog::rotateAndDropAfterPublish() noexcept
+{
+    chassert(!current_log_is_unpublished);
+
+    /// The operation has already succeeded, and this is only housekeeping, which is retried on the next operation
+    /// (see also `rotateAndDropIfNeededAfterWrite`).
+    try
+    {
+        if (current_log_content.size() >= MAX_OVERWRITTEN_LOG_SIZE)
+            startNewLog();
+
+        dropOutdatedLogs(MAX_LOGS_TO_DROP_PER_OPERATION);
+    }
+    catch (...)
+    {
+        tryLogCurrentException(__PRETTY_FUNCTION__, "Error while removing outdated MergeTree deduplication logs in " + logs_dir + ", will retry on the next operation");
+    }
+}
+
+void MergeTreeDeduplicationLog::addPartAndPublish(const std::vector<std::string> & block_ids, const MergeTreePartInfo & part_info)
+{
+    MergeTreeDeduplicationLogRecord record;
+    record.operation = MergeTreeDeduplicationOp::ADD;
+    record.part_name = part_info.getPartNameAndCheckFormat(format_version);
+
+    WriteBufferFromOwnString records;
+    for (const auto & block_id : block_ids)
+    {
+        record.block_id = block_id;
+        writeRecord(record, records);
+    }
+
+    const size_t previous_size = current_log_content.size();
+    current_log_content += records.str();
+
+    try
+    {
+        publishCurrentLog(block_ids.size());
+    }
+    catch (...)
+    {
+        /// The insert fails, so its records must not be published by the next operation. The state of the file is unknown now:
+        /// it may have the new records if only the response of the object storage was lost, or it may be removed by the rollback
+        /// of the disk transaction. The next operation or `shutdown` overwrites it with the correct contents.
+        current_log_content.resize(previous_size);
+        existing_logs[current_log_number].entries_count -= block_ids.size();
+        throw;
+    }
+
+    for (const auto & block_id : block_ids)
+        deduplication_map.insert(block_id, part_info);
+
+    rotateAndDropAfterPublish();
+}
+
+void MergeTreeDeduplicationLog::dropPartAndPublish(const MergeTreePartInfo & drop_part_info, bool sync_to_disk, bool include_covered_parts)
+{
+    WriteBufferFromOwnString records;
+    std::vector<std::string> block_ids;
+
+    for (const auto & [block_id, part_info] : deduplication_map)
+    {
+        if (include_covered_parts ? drop_part_info.contains(part_info) : drop_part_info == part_info)
+        {
+            MergeTreeDeduplicationLogRecord record;
+            record.operation = MergeTreeDeduplicationOp::DROP;
+            record.part_name = part_info.getPartNameAndCheckFormat(format_version);
+            record.block_id = block_id;
+            writeRecord(record, records);
+            block_ids.push_back(block_id);
+        }
+    }
+
+    /// The previous operation could fail to write its records, and a durable removal has to make them durable too.
+    if (block_ids.empty() && !(sync_to_disk && current_log_is_unpublished))
+        return;
+
+    current_log_content += records.str();
+    for (const auto & block_id : block_ids)
+        deduplication_map.erase(block_id);
+
+    /// Unlike in `addPart`, the records stay in `current_log_content` if they fail to be written, so the next operation
+    /// writes them. The part is removed anyway, and a retry of its insert must not be deduplicated.
+    try
+    {
+        publishCurrentLog(block_ids.size());
+    }
+    catch (...)
+    {
+        if (sync_to_disk)
+            throw;
+
+        /// The part is usually removed from the table already, so it is too late to fail, and the caller
+        /// would not remove the other parts from the log.
+        tryLogCurrentException(__PRETTY_FUNCTION__, "Error while writing MergeTree deduplication log in " + logs_dir + ", will retry on the next operation");
+        return;
+    }
+
+    rotateAndDropAfterPublish();
 }
 
 bool MergeTreeDeduplicationLog::containsAny(const std::vector<std::string> & block_ids)
@@ -360,6 +522,12 @@ std::vector<MergeTreeDeduplicationLog::AddPartResult> MergeTreeDeduplicationLog:
         throw Exception(ErrorCodes::ABORTED, "Storage has been shutdown when we add this part.");
     }
 
+    if (!disk_supports_writing_with_append)
+    {
+        addPartAndPublish(block_ids, part_info);
+        return {};
+    }
+
     prepareToWrite();
 
     for (const auto & block_id : block_ids)
@@ -398,6 +566,12 @@ void MergeTreeDeduplicationLog::dropPart(const MergeTreePartInfo & drop_part_inf
     if (stopped)
     {
         throw Exception(ErrorCodes::ABORTED, "Storage has been shutdown when we drop this part.");
+    }
+
+    if (!disk_supports_writing_with_append)
+    {
+        dropPartAndPublish(drop_part_info, sync_to_disk, include_covered_parts);
+        return;
     }
 
     /// A previous durable removal failed after removing its records from memory, so this call would not write them again,
@@ -479,9 +653,11 @@ void MergeTreeDeduplicationLog::setDeduplicationWindowSize(size_t deduplication_
     if (stopped)
         return;
 
+    const bool window_changed = deduplication_window != deduplication_window_;
+
     /// `load` replays the logs with the new window, which can bring back block ids that are no longer in memory,
     /// so the block ids that stay in the window are written to a new log, and all the older logs are dropped.
-    if (deduplication_window != deduplication_window_ && (deduplication_window != 0 || !existing_logs.empty()))
+    if (window_changed && (deduplication_window != 0 || !existing_logs.empty()))
     {
         size_t evicted = deduplication_map.size() > deduplication_window_ ? deduplication_map.size() - deduplication_window_ : 0;
         size_t snapshot_log_number = current_log_number + 1;
@@ -543,6 +719,15 @@ void MergeTreeDeduplicationLog::setDeduplicationWindowSize(size_t deduplication_
         disk->createDirectories(logs_dir);
 
     deduplication_map.setMaxSize(deduplication_window);
+
+    if (!disk_supports_writing_with_append)
+    {
+        /// The log with the snapshot is complete.
+        if (window_changed)
+            startNewLog();
+        return;
+    }
+
     rotateAndDropIfNeeded();
 
     /// If the current log is unfinished, an appending writer for it is opened lazily on the first
@@ -559,6 +744,19 @@ void MergeTreeDeduplicationLog::shutdown()
         return;
 
     stopped = true;
+
+    if (current_log_is_unpublished)
+    {
+        try
+        {
+            publishCurrentLog(/*num_new_records=*/ 0);
+        }
+        catch (...)
+        {
+            tryLogCurrentException(__PRETTY_FUNCTION__, "Error while writing MergeTree deduplication log in " + logs_dir);
+        }
+    }
+
     if (current_writer)
     {
         /// If an error has occurred during finalize, we'd like to have the exception set for reset.
