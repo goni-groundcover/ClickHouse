@@ -1,0 +1,12 @@
+-- 10 rows, one file of the log
+10
+1
+-- the inserts do not copy or delete objects
+10	0	0
+-- the window is the same after the log is loaded again: 8, 9 and 10 are duplicates, 7 is not
+11
+-- the window is 9, 10, 7 now; removed parts are not deduplicated, also after the log is loaded again
+5
+7
+-- the window can be changed
+8
