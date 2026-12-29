@@ -1,11 +1,14 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/PlainRewritable/Metadata/BlobLinkCounts.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/PlainRewritable/Metadata/FsMetadata.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/PlainRewritable/Metadata/FsSnapshot.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/PlainRewritable/Metadata/PersistentMap.h>
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <map>
 #include <random>
+#include <set>
 
 using namespace DB;
 
@@ -114,6 +117,102 @@ TEST(FsSnapshot, WideDirectoryRemovalSharesUnchangedEntries)
     EXPECT_FALSE(changed.existsDirectory("table/5000"));
     EXPECT_EQ(original.listDirectory("table").size(), 10000);
     EXPECT_EQ(changed.listDirectory("table").size(), 9999);
+}
+
+TEST(FsSnapshot, DirectoryWithManyFilesSharesUnchangedEntries)
+{
+    static constexpr size_t FILES = 10000;
+
+    auto blob_link_counts = std::make_shared<BlobLinkCounts>();
+    FsSnapshot original(blob_link_counts);
+    std::unordered_map<std::string, FileRemoteInfo> files;
+    for (size_t i = 0; i < FILES; ++i)
+        files[std::to_string(i)] = {i, 456, ""};
+    original.recordDirectoryPath("table/part", {.remote_path = "remote", .etag = "", .files = std::move(files)});
+
+    FsSnapshot added(original.getRoot(), blob_link_counts);
+    added.recordFile("table/part/new", {123, 456, ""});
+    FsSnapshot removed(original.getRoot(), blob_link_counts);
+    removed.removeFile("table/part/5000");
+
+    const auto original_info = original.getDirectoryRemoteInfo("table/part");
+    std::set<const void *> original_entries;
+    for (const auto & entry : original_info->files)
+        original_entries.insert(&entry);
+    ASSERT_EQ(original_entries.size(), FILES);
+
+    /// A change of one file must share the other files with the previous version, not copy all of them: a transaction that
+    /// creates or removes all the files of a part changes them one by one.
+    for (const auto * changed : {&added, &removed})
+    {
+        const auto changed_info = changed->getDirectoryRemoteInfo("table/part");
+        size_t copied_entries = 0;
+        for (const auto & entry : changed_info->files)
+            if (!original_entries.contains(&entry))
+                ++copied_entries;
+        EXPECT_LT(copied_entries, 32);
+    }
+
+    EXPECT_EQ(original.listDirectory("table/part").size(), FILES);
+    EXPECT_EQ(added.listDirectory("table/part").size(), FILES + 1);
+    EXPECT_EQ(removed.listDirectory("table/part").size(), FILES - 1);
+    EXPECT_TRUE(added.existsFile("table/part/new"));
+    EXPECT_FALSE(removed.existsFile("table/part/5000"));
+}
+
+TEST(FsSnapshot, PersistentMapMatchesOrderedMap)
+{
+    std::mt19937 random(123); // NOLINT(bugprone-random-generator-seed,cert-msc32-c,cert-msc51-cpp): deterministic seed for reproducible test
+
+    auto check = [](const PersistentMap<int> & map, const std::map<std::string, int> & reference)
+    {
+        EXPECT_EQ(map.size(), reference.size());
+        EXPECT_EQ(map.empty(), reference.empty());
+        EXPECT_TRUE(std::ranges::equal(map, reference));
+        for (auto it = reference.begin(); it != reference.end(); ++it)
+        {
+            EXPECT_EQ(map.at(it->first), it->second);
+            /// The iterator is positioned in the middle of the map, so it has to know what comes next.
+            EXPECT_TRUE(std::ranges::equal(map.find(it->first), map.end(), it, reference.end()));
+        }
+    };
+
+    /// Build a map of each size at once, then change it.
+    for (size_t size = 0; size < 64; ++size)
+    {
+        std::unordered_map<std::string, int> values;
+        for (size_t i = 0; i < size; ++i)
+            values.emplace(std::to_string(i), static_cast<int>(i));
+        std::map<std::string, int> expected(values.begin(), values.end());
+        PersistentMap<int> actual(std::move(values));
+        check(actual, expected);
+
+        for (size_t i = 0; i < 20; ++i)
+        {
+            const auto snapshot = actual;
+            const auto before = expected;
+            const auto key = std::to_string(random() % 64);
+            const int value = static_cast<int>(random());
+            switch (random() % 3)
+            {
+                case 0:
+                    EXPECT_EQ(actual.emplace(key, value), expected.emplace(key, value).second);
+                    break;
+                case 1:
+                    actual.insert_or_assign(key, value);
+                    expected.insert_or_assign(key, value);
+                    break;
+                default:
+                    EXPECT_EQ(actual.erase(key), expected.erase(key));
+                    EXPECT_FALSE(actual.contains(key));
+                    EXPECT_EQ(actual.find(key), actual.end());
+                    EXPECT_THROW(std::ignore = actual.at(key), std::out_of_range);
+                    break;
+            }
+            check(actual, expected);
+            check(snapshot, before);
+        }
+    }
 }
 
 TEST(FsSnapshot, DirectoryMapMatchesOrderedMap)
