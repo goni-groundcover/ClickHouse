@@ -2,11 +2,14 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/PlainRewritable/Metadata/FsMetadata.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/PlainRewritable/Metadata/FsSnapshot.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/PlainRewritable/Metadata/PersistentMap.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/PlainRewritable/Transactions/PathLocks.h>
 
-#include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
+#include <future>
 #include <map>
 #include <random>
 #include <set>
@@ -282,6 +285,50 @@ TEST(FsSnapshot, ConcurrentCommitsAreAtomicAndNotLost)
     EXPECT_EQ(
         CurrentMetrics::get(CurrentMetrics::DiskPlainRewritableLocalFileCount) - files_before,
         THREADS * SMALL_COMMITS + LARGE_COMMITS * FILES);
+}
+
+TEST(PathLocks, FilesAreCoveredByTheirDirectory)
+{
+    using Paths = std::vector<std::string>;
+
+    auto check = [](const Paths & lhs, const Paths & rhs, bool conflict)
+    {
+        for (const auto & [held, requested] : {std::pair(lhs, rhs), std::pair(rhs, lhs)})
+        {
+            /// A failed check may take the whole timeout, one is enough.
+            if (HasFailure())
+                return;
+
+            SCOPED_TRACE(fmt::format("held: {}, requested: {}", fmt::join(held, ", "), fmt::join(requested, ", ")));
+
+            PathLocks locks;
+            auto guard = locks.lock(held);
+            auto acquired = std::async(std::launch::async, [&] { auto other_guard = locks.lock(requested); });
+            const auto status = acquired.wait_for(conflict ? std::chrono::milliseconds(20) : std::chrono::minutes(1));
+
+            /// The destructor of the future waits for the second request, so release the first one before any check can fail.
+            guard = PathLocks::Guard();
+            EXPECT_EQ(status, conflict ? std::future_status::timeout : std::future_status::ready);
+            EXPECT_EQ(acquired.wait_for(std::chrono::minutes(1)), std::future_status::ready);
+        }
+    };
+
+    /// `-` is less than `/`, so there are other paths between a directory and its files in the sorted order.
+    const Paths part{"table/part", "table/part-1", "table/part-1/data", "table/part/data", "table/part/dir/data"};
+    check(part, {"table/part_2", "table/part_2/data"}, false);
+    check(part, {"table/par", "table/part-", "other/part/data", "data"}, false);
+    check(part, {"table/part/data"}, true);
+    check(part, {"table/part/new"}, true);
+    check(part, {"table/part-1/new"}, true);
+    check(part, {"other", "table"}, true);
+    check(part, {"", "other"}, true);
+
+    /// The directory itself is not requested.
+    const Paths files{"table/part/data", "table/part/dir/data"};
+    check(files, {"table/part/new", "table/part/dir/new"}, false);
+    check(files, {"table/part/data"}, true);
+    check(files, {"table/part/dir"}, true);
+    check(files, {"table/part/data/nested"}, true);
 }
 
 TEST(FsSnapshot, DirectoryMapMatchesOrderedMap)

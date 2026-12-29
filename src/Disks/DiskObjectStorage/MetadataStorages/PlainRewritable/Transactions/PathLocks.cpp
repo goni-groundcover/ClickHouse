@@ -3,10 +3,30 @@
 #include <Common/UniqueLock.h>
 
 #include <algorithm>
+#include <string_view>
 #include <utility>
 
 namespace DB
 {
+
+namespace
+{
+
+/// Whether any of the ancestors of the path is among the sorted paths.
+bool hasAncestor(const std::vector<std::string> & sorted_paths, std::string_view path)
+{
+    while (!path.empty())
+    {
+        const auto slash = path.rfind('/');
+        path = path.substr(0, slash == std::string_view::npos ? 0 : slash);
+        if (std::binary_search(sorted_paths.begin(), sorted_paths.end(), path))
+            return true;
+    }
+
+    return false;
+}
+
+}
 
 PathLocks::Guard::Guard(PathLocks & locks_, Requests::iterator request_)
     : locks(&locks_)
@@ -66,9 +86,18 @@ PathLocks::Guard PathLocks::lock(std::vector<std::string> paths)
     std::sort(paths.begin(), paths.end());
     paths.erase(std::unique(paths.begin(), paths.end()), paths.end());
 
+    /// Everything that conflicts with a path conflicts with its ancestors as well, so the path adds nothing to them. A transaction
+    /// that writes a part requests the directory of the part and every file in it, and all the paths of two requests are compared
+    /// with each other under the mutex, so the files are left out here.
+    /// The ancestors of a path precede it, so it is enough to look for them among the paths that are left.
+    std::vector<std::string> topmost_paths;
+    for (auto & path : paths)
+        if (!hasAncestor(topmost_paths, path))
+            topmost_paths.push_back(std::move(path));
+
     UniqueLock lock(mutex);
 
-    const auto request = requests.emplace(requests.end(), Request{std::move(paths)});
+    const auto request = requests.emplace(requests.end(), Request{std::move(topmost_paths)});
 
     released.wait(lock.getUnderlyingLock(), [&]() TSA_NO_THREAD_SAFETY_ANALYSIS
     {
