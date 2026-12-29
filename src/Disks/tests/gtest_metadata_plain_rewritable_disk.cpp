@@ -1,3 +1,5 @@
+#include "config.h"
+
 #include <Compression/CompressionInfo.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/IMetadataStorage.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
@@ -21,6 +23,7 @@
 
 #include <Common/thread_local_rng.h>
 #include <Common/FailPoint.h>
+#include <Common/Jemalloc.h>
 #include <Common/ProfileEvents.h>
 #include <Common/tests/gtest_global_context.h>
 
@@ -4682,3 +4685,91 @@ TEST_F(MetadataPlainRewritableDiskTest, ReadOnlyLoadOfPendingReplace)
 
     read_only_metadata->shutdown();
 }
+
+/// A part is removed by a transaction that unlinks all of its files and then removes the directory.
+TEST_F(MetadataPlainRewritableDiskTest, RemoveDirectoryWithItsFiles)
+{
+    static constexpr size_t FILES = 50;
+
+    auto metadata = getMetadataStorage("RemoveDirectoryWithItsFiles");
+    auto object_storage = getObjectStorage("RemoveDirectoryWithItsFiles");
+
+    {
+        auto tx = metadata->createTransaction();
+        tx->createDirectory("part");
+        for (size_t i = 0; i < FILES; ++i)
+        {
+            const auto path = fmt::format("part/{}", i);
+            const auto key = tx->generateObjectKeyForPath(path).serialize();
+            const auto size = writeObject(object_storage, key, std::to_string(i));
+            tx->createMetadataFile(path, {StoredObject(key, path, size)});
+        }
+        tx->commit(DB::NoCommitOptions{});
+    }
+
+    const auto objects_before = allObjects(object_storage, "RemoveDirectoryWithItsFiles");
+
+    for (const bool fail : {true, false})
+    {
+        auto tx = metadata->createTransaction();
+        for (size_t i = 0; i < FILES; ++i)
+            tx->unlinkFile(fmt::format("part/{}", i), /*if_exists=*/false, /*should_remove_objects=*/true);
+        tx->removeDirectory("part");
+
+        if (fail)
+        {
+            /// Everything is removed by the time of the failure, and has to be put back.
+            tx->moveFile("non-existing", "other-place");
+            EXPECT_ANY_THROW(tx->commit(DB::NoCommitOptions{}));
+            EXPECT_EQ(allObjects(object_storage, "RemoveDirectoryWithItsFiles"), objects_before);
+        }
+        else
+        {
+            tx->commit(DB::NoCommitOptions{});
+            EXPECT_TRUE(listAllBlobs("RemoveDirectoryWithItsFiles").empty());
+        }
+
+        for (size_t load = 0; load < 2; ++load)
+        {
+            EXPECT_EQ(metadata->existsDirectory("part"), fail);
+            EXPECT_EQ(metadata->listDirectory("part").size(), fail ? FILES : 0);
+            metadata = restartMetadataStorage("RemoveDirectoryWithItsFiles");
+        }
+    }
+}
+
+#if USE_JEMALLOC
+/// A transaction adds the files of a directory one by one, so it must not copy the list of the files for each of them.
+/// The work is measured by the amount of memory allocated by the thread, which is counted by jemalloc.
+TEST_F(MetadataPlainRewritableDiskTest, WorkOfTransactionIsProportionalToNumberOfFiles)
+{
+    for (const bool enabled : {true, false})
+    {
+        hard_links_enabled = enabled;
+        auto metadata = getMetadataStorage(enabled ? "WorkOfTransaction" : "WorkOfTransactionWithoutHardLinks");
+
+        auto measure = [&](size_t files)
+        {
+            const auto allocated = [] { return Jemalloc::getValue<UInt64>("thread.allocated"); };
+            const auto directory = std::to_string(files);
+            const auto allocated_before = allocated();
+
+            auto tx = metadata->createTransaction();
+            tx->createDirectory(directory);
+            for (size_t i = 0; i < files; ++i)
+            {
+                const auto path = fmt::format("{}/{}", directory, i);
+                tx->createMetadataFile(path, {StoredObject(tx->generateObjectKeyForPath(path).serialize(), path, 1)});
+            }
+            tx->commit(DB::NoCommitOptions{});
+
+            return allocated() - allocated_before;
+        };
+
+        /// There are 8 times more files. The work would grow by a factor of 64 if it were quadratic.
+        const auto small = measure(250);
+        const auto large = measure(2000);
+        EXPECT_LT(large, small * 16) << "enable_hard_links = " << enabled;
+    }
+}
+#endif

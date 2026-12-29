@@ -1,5 +1,7 @@
 #pragma once
 
+#include <Disks/DiskObjectStorage/MetadataStorages/PlainRewritable/Metadata/PersistentMap.h>
+
 #include <functional>
 #include <memory>
 #include <string>
@@ -8,7 +10,6 @@ namespace DB
 {
 
 struct FsNode;
-struct FsDirectoryEntry;
 
 /// Subdirectories of a directory node, keyed by name.
 class FsDirectoryEntries
@@ -21,7 +22,7 @@ public:
     void forEachChild(const std::function<void(const std::string & name, const std::shared_ptr<FsNode> & child)> & callback) const;
 
 private:
-    std::shared_ptr<const FsDirectoryEntry> root;
+    PersistentMap<std::shared_ptr<FsNode>> entries;
 };
 
 }

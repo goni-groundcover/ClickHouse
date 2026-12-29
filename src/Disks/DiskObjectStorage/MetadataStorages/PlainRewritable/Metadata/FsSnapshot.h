@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Disks/DiskObjectStorage/MetadataStorages/PlainRewritable/Metadata/FsDirectoryEntries.h>
+#include <Disks/DiskObjectStorage/MetadataStorages/PlainRewritable/Metadata/PersistentMap.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/NormalizedPath.h>
 
 #include <Common/CurrentMetrics.h>
@@ -33,7 +34,8 @@ struct DirectoryRemoteInfo
     std::string remote_path;
     std::string etag;
     time_t last_modified = 0;
-    std::unordered_map<std::string, FileRemoteInfo> files;
+    /// Copies of the map share its entries, so this structure is cheap to copy, however many files there are.
+    PersistentMap<FileRemoteInfo> files;
     /// The `prefix.path` object of this directory lists the files explicitly (see `PrefixPath.h`).
     /// In this form the set of files is defined by the list, not by the blobs stored under the directory prefix,
     /// so the blobs may be shared with other directories (hard links) and may have arbitrary names.

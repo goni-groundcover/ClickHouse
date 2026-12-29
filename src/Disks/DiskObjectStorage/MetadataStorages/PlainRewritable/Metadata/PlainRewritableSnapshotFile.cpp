@@ -177,6 +177,7 @@ PlainRewritableRemoteLayout readPlainRewritableSnapshot(ReadBuffer & in)
 
         UInt64 files_count = 0;
         readVarUInt(files_count, compressed);
+        std::unordered_map<std::string, FileRemoteInfo> files;
         for (UInt64 j = 0; j < files_count; ++j)
         {
             std::string name;
@@ -189,9 +190,10 @@ PlainRewritableRemoteLayout readPlainRewritableSnapshot(ReadBuffer & in)
             file_info.last_modified = static_cast<time_t>(file_last_modified);
             readSnapshotString(file_info.blob_key, compressed);
 
-            if (!info.files.emplace(std::move(name), file_info).second)
+            if (!files.emplace(std::move(name), file_info).second)
                 throw Exception(ErrorCodes::INCORRECT_DATA, "Duplicate file in the directory '{}' of the plain_rewritable snapshot file", path);
         }
+        info.files = std::move(files);
 
         if (!layout.emplace(std::move(path), std::move(info)).second)
             throw Exception(ErrorCodes::INCORRECT_DATA, "Duplicate directory in the plain_rewritable snapshot file");
