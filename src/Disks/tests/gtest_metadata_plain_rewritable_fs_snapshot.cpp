@@ -3,12 +3,20 @@
 #include <Disks/DiskObjectStorage/MetadataStorages/PlainRewritable/Metadata/FsSnapshot.h>
 #include <Disks/DiskObjectStorage/MetadataStorages/PlainRewritable/Metadata/PersistentMap.h>
 
+#include <fmt/format.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <map>
 #include <random>
 #include <set>
+#include <thread>
+
+namespace CurrentMetrics
+{
+    extern const Metric DiskPlainRewritableLocalDirectoryMapSize;
+    extern const Metric DiskPlainRewritableLocalFileCount;
+}
 
 using namespace DB;
 
@@ -213,6 +221,67 @@ TEST(FsSnapshot, PersistentMapMatchesOrderedMap)
             check(snapshot, before);
         }
     }
+}
+
+TEST(FsSnapshot, ConcurrentCommitsAreAtomicAndNotLost)
+{
+    static constexpr size_t THREADS = 4;
+    static constexpr size_t SMALL_COMMITS = 100;
+    static constexpr size_t LARGE_COMMITS = 5;
+    static constexpr size_t FILES = 1000;
+    static constexpr size_t COMMITS = THREADS * SMALL_COMMITS + LARGE_COMMITS;
+
+    const auto directories_before = CurrentMetrics::get(CurrentMetrics::DiskPlainRewritableLocalDirectoryMapSize);
+    const auto files_before = CurrentMetrics::get(CurrentMetrics::DiskPlainRewritableLocalFileCount);
+    FsMetadata fs(CurrentMetrics::DiskPlainRewritableLocalDirectoryMapSize, CurrentMetrics::DiskPlainRewritableLocalFileCount);
+
+    auto commit = [&](const std::string & directory, size_t files)
+    {
+        auto transaction = fs.takeReadWriteSnapshot();
+        transaction->resetToRoot(fs.takeReadOnlySnapshot()->getRoot());
+        transaction->recordDirectoryPath(directory, {.remote_path = directory, .etag = "", .files = {}});
+        for (size_t i = 0; i < files; ++i)
+            transaction->recordFile(fmt::format("{}/{}", directory, i), {1, 0, ""});
+        EXPECT_TRUE(fs.applyJournal(transaction->getJournal()).empty());
+    };
+
+    std::vector<std::thread> threads;
+    for (size_t thread = 0; thread < THREADS; ++thread)
+    {
+        threads.emplace_back([&, thread]
+        {
+            for (size_t i = 0; i < SMALL_COMMITS; ++i)
+                commit(fmt::format("small/{}_{}", thread, i), 1);
+        });
+    }
+    threads.emplace_back([&]
+    {
+        for (size_t i = 0; i < LARGE_COMMITS; ++i)
+            commit(fmt::format("large/{}", i), FILES);
+    });
+
+    /// Every commit increments the version and creates one directory with all of its files.
+    UInt64 previous_version = 0;
+    while (previous_version < COMMITS && !HasFailure())
+    {
+        const auto [snapshot, version] = fs.takeReadOnlySnapshotWithVersion();
+        EXPECT_GE(version, previous_version);
+        previous_version = version;
+
+        const auto large_directories = snapshot->listDirectory("large");
+        EXPECT_EQ(snapshot->listDirectory("small").size() + large_directories.size(), version);
+        for (const auto & directory : large_directories)
+            EXPECT_EQ(snapshot->getDirectoryRemoteInfo("large/" + directory)->files.size(), FILES);
+        std::this_thread::yield();
+    }
+
+    for (auto & thread : threads)
+        thread.join();
+
+    EXPECT_EQ(CurrentMetrics::get(CurrentMetrics::DiskPlainRewritableLocalDirectoryMapSize) - directories_before, COMMITS);
+    EXPECT_EQ(
+        CurrentMetrics::get(CurrentMetrics::DiskPlainRewritableLocalFileCount) - files_before,
+        THREADS * SMALL_COMMITS + LARGE_COMMITS * FILES);
 }
 
 TEST(FsSnapshot, DirectoryMapMatchesOrderedMap)

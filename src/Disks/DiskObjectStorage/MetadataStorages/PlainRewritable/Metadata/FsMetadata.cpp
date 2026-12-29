@@ -17,21 +17,34 @@ FsMetadata::FsMetadata(CurrentMetrics::Metric metric_directories_name, CurrentMe
 
 std::vector<std::string> FsMetadata::applyJournal(const FsJournal & journal)
 {
-    UniqueLock lock(mutex);
+    std::vector<std::string> unlinked_blob_keys;
+    /// Destroying it may take a while, so it outlives the locks.
+    std::shared_ptr<const FsSnapshot> replaced_snapshot;
 
-    /// The nodes of the latest snapshot are never mutated in place, so readers holding it are not affected.
-    auto new_snapshot = std::make_shared<FsSnapshot>(latest_snapshot->getRoot(), blob_link_counts);
-    new_snapshot->setBackupsOfPendingReplaceTargets(latest_snapshot->getBackupsOfPendingReplaceTargets());
-    new_snapshot->replay(journal);
+    {
+        UniqueLock publish_lock(publish_mutex);
+        const auto base = takeReadOnlySnapshot();
 
-    const auto [directories_delta, files_delta] = new_snapshot->getRemoteLayoutDeltas();
-    auto unlinked_blob_keys = blob_link_counts->apply(new_snapshot->getBlobLinkDeltas());
-    /// The deltas are now part of the committed counts; drop them so reads through the committed snapshot do not re-apply them.
-    new_snapshot->resetDeltas();
-    latest_snapshot = std::move(new_snapshot);
-    ++version;
-    remote_layout_directories_count.add(directories_delta);
-    remote_layout_files_count.add(files_delta);
+        /// The nodes of the latest snapshot are never mutated in place, so readers holding it are not affected.
+        auto new_snapshot = std::make_shared<FsSnapshot>(base->getRoot(), blob_link_counts);
+        new_snapshot->setBackupsOfPendingReplaceTargets(base->getBackupsOfPendingReplaceTargets());
+        /// Takes time proportional to the number of the changed files, so the readers must not wait for it.
+        new_snapshot->replay(journal);
+
+        const auto [directories_delta, files_delta] = new_snapshot->getRemoteLayoutDeltas();
+        const auto blob_link_deltas = new_snapshot->getBlobLinkDeltas();
+        /// The deltas become a part of the committed counts; drop them so reads through the committed snapshot do not re-apply them.
+        new_snapshot->resetDeltas();
+
+        UniqueLock lock(mutex);
+        unlinked_blob_keys = blob_link_counts->apply(blob_link_deltas);
+        replaced_snapshot = std::move(latest_snapshot);
+        latest_snapshot = std::move(new_snapshot);
+        ++version;
+        remote_layout_directories_count.add(directories_delta);
+        remote_layout_files_count.add(files_delta);
+    }
+
     return unlinked_blob_keys;
 }
 
@@ -51,12 +64,19 @@ void FsMetadata::applyLayout(
 
     const auto [directories_count, files_count] = new_tree->getRemoteLayoutDeltas();
 
-    UniqueLock lock(mutex);
-    blob_link_counts->replace(new_blob_link_counts);
-    latest_snapshot = std::move(new_tree);
-    ++version;
-    remote_layout_directories_count.changeTo(directories_count);
-    remote_layout_files_count.changeTo(files_count);
+    /// It describes the whole disk, and destroying it may take a while, so it outlives the locks.
+    std::shared_ptr<const FsSnapshot> replaced_snapshot;
+
+    {
+        UniqueLock publish_lock(publish_mutex);
+        UniqueLock lock(mutex);
+        blob_link_counts->replace(new_blob_link_counts);
+        replaced_snapshot = std::move(latest_snapshot);
+        latest_snapshot = std::move(new_tree);
+        ++version;
+        remote_layout_directories_count.changeTo(directories_count);
+        remote_layout_files_count.changeTo(files_count);
+    }
 }
 
 std::shared_ptr<FsSnapshot> FsMetadata::takeReadWriteSnapshot() const

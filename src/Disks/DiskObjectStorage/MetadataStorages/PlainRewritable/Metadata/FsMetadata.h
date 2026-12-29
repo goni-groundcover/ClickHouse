@@ -36,7 +36,10 @@ public:
     UInt64 getVersion() const;
 
 private:
-    mutable std::mutex mutex;
+    /// Serializes the changes: its holder prepares a new version on top of the latest one, which cannot be replaced meanwhile.
+    std::mutex publish_mutex;
+    /// Protects the committed state, and every operation with the disk takes it. So a new version is prepared without it.
+    mutable std::mutex mutex TSA_ACQUIRED_AFTER(publish_mutex);
     const std::shared_ptr<BlobLinkCounts> blob_link_counts;
     std::shared_ptr<FsSnapshot> latest_snapshot TSA_GUARDED_BY(mutex);
     UInt64 version TSA_GUARDED_BY(mutex) = 0;
